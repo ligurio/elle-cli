@@ -6,7 +6,6 @@
   (:require [clojure.test :refer [deftest is testing]]
             [clojure.java.io :as io]
             [clojure.data.json :as json]
-            [jepsen.history :as h]
             [clojure.tools.cli :as tools-cli]
             [elle_cli.cli :as cli]))
 
@@ -238,7 +237,7 @@
   returning the analysis."
   [model case & [extra-opts]]
   (cli/check-history model
-                     (h/history (read-ops (history-file case)))
+                     (read-ops (history-file case))
                      (merge default-opts (get case-opts case) extra-opts)))
 
 (defn analysis->json
@@ -302,3 +301,175 @@
     (flush)
     (testing (str model ": " case " with options " (pr-str opts))
       (assert-result model case (check-case model case opts)))))
+
+(deftest check-model-mismatch
+  (testing "rw-register cannot check a list-append history"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo
+          #"list-append"
+          (check-case "rw-register" "list-append-gh-30" {:strict true}))))
+  (testing "list-append cannot check a rw-register history"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo
+          #"rw-register"
+          (check-case "list-append" "rw-register" {:strict true}))))
+  (testing "rw-register cannot check a flat cas-register history"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo
+          #"cas-register"
+          (check-case "rw-register" "bad-analysis" {:strict true}))))
+  (testing "cas-register cannot check a transactional rw-register history"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo
+          #"rw-register"
+          (check-case "cas-register" "rw-register" {:strict true})))))
+
+(defn warning-text
+  "Run non-strict validation and return everything written to stderr."
+  [model ops]
+  (let [err (java.io.StringWriter.)]
+    (binding [*err* err]
+      (cli/validate-history model ops false))
+    (str err)))
+
+(deftest check-model-mismatch-warns-without-strict
+  (testing "a mismatch warns on stderr instead of throwing"
+    (let [err (java.io.StringWriter.)
+          result (binding [*err* err]
+                   (cli/validate-history
+                     "rw-register"
+                     (read-ops (history-file "list-append-gh-30"))
+                     false))]
+      (is (nil? result))
+      (is (re-find #"does not match this history" (str err)))
+      (is (re-find #"list-append" (str err)))))
+  (testing "a compatible history does not warn"
+    (is (= "" (warning-text "rw-register"
+                            (read-ops (history-file "rw-register")))))))
+
+(deftest check-history-semantics
+  (testing "a valid history passes"
+    (let [ops [{:type :invoke, :process 0, :f :txn,
+                :value [[:r :x nil]], :index 0}
+               {:type :ok, :process 0, :f :txn,
+                :value [[:r :x 1]], :index 1}]]
+      (is (nil? (cli/validate-history "rw-register" ops true)))
+      (is (= "" (warning-text "rw-register" ops)))))
+  (testing "invalid or missing :type"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo
+          #"invalid or missing :type"
+          (cli/validate-history
+            "rw-register"
+            [{:type :bogus, :process 0, :f :read, :index 0}]
+            true))))
+  (testing "an :invoke while an operation is already running"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo
+          #"already has a running operation"
+          (cli/validate-history
+            "rw-register"
+            [{:type :invoke, :process 0, :f :read, :index 0}
+             {:type :invoke, :process 0, :f :read, :index 1}]
+            true))))
+  (testing "a completion without a matching :invoke"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo
+          #"completion without a matching :invoke"
+          (cli/validate-history
+            "rw-register"
+            [{:type :ok, :process 0, :f :read, :index 0}]
+            true))))
+  (testing "an operation after a process completed with :info"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo
+          #"already completed with :info"
+          (cli/validate-history
+            "rw-register"
+            [{:type :invoke, :process 0, :f :read, :index 0}
+             {:type :info, :process 0, :f :read, :index 1}
+             {:type :invoke, :process 0, :f :read, :index 2}]
+            true))))
+  (testing "a nemesis operation without :type :info"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo
+          #"nemesis operation that does not have :type :info"
+          (cli/validate-history
+            "rw-register"
+            [{:type :invoke, :process :nemesis, :f :start, :index 0}]
+            true))))
+  (testing "indices that are not ascending"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo
+          #"ascending :index"
+          (cli/validate-history
+            "rw-register"
+            [{:type :invoke, :process 0, :f :read, :index 1}
+             {:type :ok, :process 0, :f :read, :index 0}]
+            true))))
+  (testing "duplicate indices"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo
+          #"duplicate :index"
+          (cli/validate-history
+            "rw-register"
+            [{:type :invoke, :process 0, :f :read, :index 0}
+             {:type :ok, :process 0, :f :read, :index 0}]
+            true))))
+  (testing "an :index present on some operations but missing on others"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo
+          #"missing :index while other operations have one"
+          (cli/validate-history
+            "rw-register"
+            [{:type :invoke, :process 0, :f :read}
+             {:type :ok, :process 0, :f :read, :index 1}]
+            true))))
+  (testing "a non-integer :index"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo
+          #"non-integer :index"
+          (cli/validate-history
+            "rw-register"
+            [{:type :invoke, :process 0, :f :read, :index "0"}]
+            true))))
+  (testing "a transaction whose value is not a list of micro-operations"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo
+          #"not a list of micro-operations"
+          (cli/validate-history
+            "rw-register"
+            [{:type :invoke, :process 0, :f :txn, :value 42, :index 0}]
+            true))))
+  (testing "a micro-operation that does not have three elements"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo
+          #"expected \[f k v\]"
+          (cli/validate-history
+            "rw-register"
+            [{:type :invoke, :process 0, :f :txn,
+              :value [[:r :x]], :index 0}]
+            true))))
+  (testing "a micro-operation key not supported by the model"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo
+          #"key :append"
+          (cli/validate-history
+            "rw-register"
+            [{:type :invoke, :process 0, :f :txn,
+              :value [[:append :x 1]], :index 0}]
+            true))))
+  (testing "invalid history warns in non-strict mode"
+    (is (re-find #"invalid or missing :type"
+                 (warning-text
+                   "rw-register"
+                   [{:type :bogus, :process 0, :f :read, :index 0}])))))
+
+(deftest check-strict-option
+  (testing "--strict is parsed without errors"
+    (let [{:keys [options errors]} (tools-cli/parse-opts ["--strict"] cli/opts)]
+      (is (nil? errors))
+      (is (true? (:strict options)))))
+  (testing "--strict defaults to false"
+    (let [{:keys [options]} (tools-cli/parse-opts [] cli/opts)]
+      (is (false? (:strict options))))))

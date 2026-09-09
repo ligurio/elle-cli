@@ -9,6 +9,13 @@ change log follows the conventions of
 ### Added
 
 - An option `--version` that prints the elle-cli version and exits.
+- An option `--strict` that turns a history/model mismatch into an error.
+- Validate that a history conforms to the Jepsen history format
+  and matches the selected model before running a checker, and
+  report a clear warning otherwise, instead of an obscure
+  exception from deep inside a checker (e.g. when checking a
+  `list-append` history with the `rw-register` model). With
+  `--strict` the check aborts with status 1 (#103).
 
 ### Changed
 

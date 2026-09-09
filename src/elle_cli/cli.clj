@@ -96,6 +96,308 @@
   {"edn"        read-edn-history
    "json"       read-json-history})
 
+(def model-specs
+  "A description of the operation rows each model can check, used to detect a
+  mis-selected model before running a checker. Every client operation in a
+  history must conform to the spec of the requested model:
+
+    :shape  The expected shape of an operation row.
+            - :txn  - :f is :txn, :value is a list of micro-operations [f k v].
+            - :mops - :f is an operation over lists, and :value is a list of
+                      micro-operations [f k v].
+            - :flat - :f is an operation with a scalar (non-transactional)
+                      value.
+    :f      (optional) A set of allowed operation keys.
+    :mops   (optional) A set of allowed micro-operation keys.
+
+  History rows produced by a nemesis (:process :nemesis, e.g. :pause, :resume,
+  :start, :stop) are not client operations and are ignored, as checkers do."
+  {"rw-register"  {:shape :txn
+                   :mops #{:r :w}}
+   "list-append"  {:shape :txn
+                   :mops #{:r :append}}
+   "long-fork"    {:shape :mops
+                   :f #{:read :write}
+                   :mops #{:r :w}}
+   "cas-register" {:shape :flat
+                   :f #{:read :write :cas}}
+   "mutex"        {:shape :flat
+                   :f #{:acquire :release}}
+   "bank"         {:shape :flat
+                   :f #{:read :transfer}}
+   "comments"     {:shape :flat
+                   :f #{:read :write}}
+   "sequential"   {:shape :flat
+                   :f #{:add :read}}
+   "counter"      {:shape :flat
+                   :f #{:add :read}}
+   "set"          {:shape :flat
+                   :f #{:add :read}}
+   "set-full"     {:shape :flat
+                   :f #{:add :read}}})
+
+(defn mop-rows
+  "Given an operation, returns its sequence of micro-operation rows [f k v] if
+  the operation is transactional (:f :txn) or its value is otherwise a list of
+  micro-operation rows; nil otherwise."
+  [op]
+  (let [v (:value op)]
+    (cond
+      (= :txn (:f op))
+      (when (sequential? v) v)
+
+      (and (sequential? v)
+           (seq v)
+           (sequential? (first v))
+           (not (map? (first v))))
+      v)))
+
+(defn row-family
+  "Classifies an operation row as :txn, :mops or :flat."
+  [op]
+  (let [f (:f op)]
+    (cond
+      (= :txn f) :txn
+      ; Elle histories often omit the :f :txn key on transaction rows.
+      (and (nil? f) (mop-rows op)) :txn
+      (mop-rows op) :mops
+      :else :flat)))
+
+(defn shape-str
+  "A short human description of an operation shape."
+  [shape]
+  (case shape
+    :txn  "a transaction (:f :txn) over micro-operations"
+    :mops "an operation whose :value is a list of micro-operations"
+    :flat "a non-transactional operation with a scalar value"))
+
+(def valid-op-types
+  "Operation :type values defined by the Jepsen history format."
+  #{:invoke :ok :info :fail})
+
+(defn txn-row?
+  "True if the operation is an Elle transaction row: either explicitly
+  :f :txn, or a row with micro-operations and no :f (Elle histories often omit
+  it)."
+  [op]
+  (or (= :txn (:f op))
+      (and (nil? (:f op)) (seq (mop-rows op)))))
+
+(defn row-err
+  "Returns nil if the operation row conforms to the model spec, or a string
+  describing why the row cannot be checked with that model."
+  [{:keys [shape f mops]} op]
+  (let [ix (if (contains? op :index) (:index op) "?")
+        family (row-family op)
+        rows (mop-rows op)]
+    (cond
+      ; An explicit transaction must contain micro-operations.
+      (and (= :txn (:f op)) (nil? rows))
+      (str "op at :index " ix " has :f :txn but its :value is not a list of "
+           "micro-operations")
+
+      ; The row doesn't have the shape this model checks.
+      (not= shape family)
+      (str "op at :index " ix " is "
+           (shape-str family)
+           ", but this model expects "
+           (shape-str shape))
+
+      ; Flat and micro-operation models restrict operation keys.
+      (and f (not (contains? f (:f op))))
+      (str "op at :index " ix " uses :f " (pr-str (:f op))
+           ", which is not supported by this model")
+
+      ; Transactional and micro-operation models restrict the shape and keys of
+      ; micro-operations.
+      (and mops rows)
+      (first
+        (keep-indexed
+          (fn [j row]
+            (cond
+              (not (sequential? row))
+              (str "op at :index " ix " contains micro-operation " j
+                   ", which is not a sequence [f k v]")
+
+              (not= 3 (count row))
+              (str "op at :index " ix " contains micro-operation " j " with "
+                   (count row) " elements, expected [f k v]")
+
+              (not (contains? mops (first row)))
+              (str "op at :index " ix " contains a micro-operation with key "
+                   (pr-str (first row)) ", which is not supported by this model")))
+          rows))
+
+      :else nil)))
+
+(defn fits-model?
+  "True if every client operation conforms to the model spec."
+  [model-name ops]
+  (let [spec (get model-specs model-name)]
+    (every? #(nil? (row-err spec %)) (filter h/client-op? ops))))
+
+(defn model-mismatch
+  "Returns an informative ex-info if client operations in a history do not have
+  the rows the requested model can check, or nil if the history is compatible.
+  The exception carries a hint about the right model, so a mis-selected model
+  can be reported instead of failing with an obscure exception deep inside a
+  checker."
+  [model-name ops]
+  (when-let [spec (get model-specs model-name)]
+    (let [client-ops (filter h/client-op? ops)
+          bad (first (keep #(row-err spec %) client-ops))]
+      (when bad
+        (let [candidates (->> (keys model-specs)
+                              (remove #{model-name})
+                              (filter #(fits-model? % client-ops))
+                              sort)
+              hint (when (seq candidates)
+                     (str ". This history looks like a "
+                          (str/join " or " (map #(str "\"" % "\"") candidates))
+                          " workload"))
+              msg (str "Model \"" model-name "\" does not match this history: "
+                       bad
+                       hint
+                       " - wrong model selected?")]
+          (ex-info msg
+                   {:model-mismatch  true
+                    :model           model-name
+                    :candidate-models (vec candidates)}))))))
+
+(defn op-location
+  "A human-readable location of an operation in a history."
+  [op i]
+  (if (contains? op :index)
+    (str ":index " (pr-str (:index op)))
+    (str "position " i)))
+
+(defn history-issues
+  "Returns a vector of human-readable strings describing how operations in a
+  history do not conform to the Jepsen history format."
+  [ops]
+  (let [ops (vec ops)
+        n (count ops)
+        issues (atom [])
+        add! (fn [i msg]
+               (swap! issues conj
+                      (str "op at " (op-location (nth ops i) i) ": " msg)))
+        indexed (keep-indexed (fn [i op]
+                                (when (contains? op :index) [i (:index op)]))
+                              ops)]
+    ; Indices must be present on all or none of the operations, be integers,
+    ; be unique and ascend in history order.
+    (when (seq indexed)
+      (when-let [[i v] (first (remove (comp integer? second) indexed))]
+        (add! i (str "has non-integer :index " (pr-str v))))
+      (when-let [i (first (keep-indexed
+                            (fn [i op] (when-not (contains? op :index) i))
+                            ops))]
+        (add! i "is missing :index while other operations have one"))
+      (let [nums (map second (filter (comp integer? second) indexed))]
+        (when (= (count nums) n)
+          (when (not= (vec nums) (vec (sort nums)))
+            (add! 0 "operations are not ordered by ascending :index"))
+          (when (not= (count nums) (count (distinct nums)))
+            (add! 0 "there are duplicate :index values")))))
+
+    ; Check individual operations and the per-process invoke/complete protocol.
+    (loop [i 0
+           states {}]
+      (if (= i n)
+        @issues
+        (let [op (nth ops i)
+              t (:type op)
+              proc (:process op)
+              client? (integer? proc)
+              st (get states proc)]
+          (when-not (contains? valid-op-types t)
+            (add! i (str "has invalid or missing :type " (pr-str t))))
+          (when-not (contains? op :process)
+            (add! i "is missing :process"))
+          (when (and (nil? (:f op)) (not (txn-row? op)))
+            (add! i "is missing :f"))
+          (when (and (contains? op :time) (not (integer? (:time op))))
+            (add! i (str "has non-integer :time " (pr-str (:time op)))))
+          (let [states'
+                (cond
+                  ; Without a process we cannot check the process protocol.
+                  (nil? proc)
+                  states
+
+                  ; Skip protocol checks for operations with an unknown type:
+                  ; they are already reported above.
+                  (not (contains? valid-op-types t))
+                  states
+
+                  client?
+                  (cond
+                    (:crashed st)
+                    (do
+                      (add! i (str "is from a client process that already "
+                                   "completed with :info"))
+                      states)
+
+                    (= t :invoke)
+                    (if (:running st)
+                      (do
+                        (add! i (str "is an :invoke while the process already "
+                                     "has a running operation"))
+                        states)
+                      (assoc states proc {:running op :crashed false}))
+
+                    (:running st)
+                    (assoc states proc {:running nil
+                                        :crashed (or (:crashed st) (= t :info))})
+
+                    :else
+                    (do
+                      (add! i "is a completion without a matching :invoke")
+                      states))
+
+                  :else
+                  (do
+                    (when (not= t :info)
+                      (add! i (str "is a nemesis operation that does not have "
+                                   ":type :info")))
+                    (if (:running st)
+                      (assoc states proc {:running nil :crashed false})
+                      (assoc states proc {:running true :crashed false}))))]
+            (recur (inc i) states')))))))
+
+(defn validation-message
+  "Formats a sequence of validation issues, limiting the number of lines."
+  [issues]
+  (let [limit 10
+        shown (take limit issues)
+        more  (- (count issues) (count shown))]
+    (str "History validation failed:\n"
+         (str/join "\n" (map #(str "  - " %) shown))
+         (when (pos? more)
+           (str "\n  ... and " more " more")))))
+
+(defn validate-history
+  "Checks that operations conform to the Jepsen history format and that client
+  operations have the rows the requested model can check. In strict mode a
+  violation throws an informative ex-info and aborts the check. Otherwise a
+  warning is printed to stderr and checking proceeds."
+  [model-name ops strict?]
+  (let [hissues (history-issues ops)
+        mismatch (model-mismatch model-name ops)
+        issues (cond-> hissues
+                 mismatch (conj (.getMessage mismatch)))]
+    (when (seq issues)
+      (let [msg (validation-message issues)]
+        (if strict?
+          (throw (ex-info msg
+                          (cond-> {:history-invalid true}
+                            mismatch (assoc :model-mismatch true
+                                            :model model-name
+                                            :candidate-models
+                                            (:candidate-models
+                                              (ex-data mismatch))))))
+          (binding [*out* *err*]
+            (println (str "Warning: " msg))))))))
+
 (def opts
   "tools.cli options"
 
@@ -118,6 +420,9 @@
     "(General) Print usage."]
    [nil "--version"
     "(General) Print version and exit."]
+   [nil "--strict"
+    "(General) Exit with an error if a history does not match the selected model."
+    :default false]
 
    ; Elle-specific options.
    ["-c" "--consistency-models CONSISTENCY-MODELS"
@@ -194,9 +499,12 @@
 
 (defn check-history
   "Check a specified history according to model specified by model name"
-  [model-name history options]
+  [model-name ops options]
 
-  (let [checker-fn (get models model-name)]
+  (validate-history model-name ops (true? (:strict options)))
+
+  (let [history (h/history ops)
+        checker-fn (get models model-name)]
     (case model-name
        ; Operations in a histories passed to a Knossos additionally normalized,
        ; see src/knossos/cli.clj:read-history.
@@ -253,8 +561,8 @@
           (throw (Exception. (format "File not found: %s" filepath))))
 
         (let [read-history  (or read-history (read-fn-by-extension filepath))
-              history       (h/history (read-history filepath))
-              analysis      (check-history model-name history options)
+              ops           (read-history filepath)
+              analysis      (check-history model-name ops options)
               validness     (:valid? analysis)
               validness     (if (keyword? validness) (name validness) validness)]
 
@@ -265,6 +573,16 @@
           (println filepath "\t" validness))))
 
       (System/exit ({true 1 false 0} (lazy-contains? (vals @results) false))))
+
+    (catch clojure.lang.ExceptionInfo e
+      (if (or (true? (:model-mismatch (ex-data e)))
+              (true? (:history-invalid (ex-data e))))
+        (do (binding [*out* *err*]
+              (println (.getMessage e)))
+            (System/exit 1))
+        (do (println)
+            (.printStackTrace e)
+            (System/exit 255))))
 
     (catch Throwable t
       (println)

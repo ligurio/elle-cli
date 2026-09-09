@@ -72,6 +72,13 @@ may fail and it is definitely a bug that should be reported. To workaround I
 recommend to use a tool [jet](https://github.com/borkdude/jet), it is a CLI to
 transform between JSON and EDN, and then pass file in EDN format to `elle-cli`.
 
+By default, `elle-cli` validates that a history conforms to the Jepsen history
+format and is compatible with the selected model, and prints a warning to
+stderr if it is not. Validation covers operation types, process
+invoke/complete pairing, indices, nemesis operations, and model-specific
+operation rows. Pass `--strict` to turn these warnings into errors: the check
+is aborted and `elle-cli` exits with status 1.
+
 ## Supported models
 
 ### rw-register
